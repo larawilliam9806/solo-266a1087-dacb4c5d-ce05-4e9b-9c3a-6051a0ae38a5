@@ -12,13 +12,35 @@ Design summary
 * Blocks pinned by an in-flight restore survive eviction: they remain on
   disk and keep counting against capacity until every restore using them
   finishes, even when no backup references them any more ("orphan" blocks).
-* A JSON manifest (atomically replaced, with a backup copy) is the source of
-  truth on restart; block files are reconciled against it at startup.
+
+Persistence model (version 2)
+-----------------------------
+A full-state *snapshot* (``manifest.json``) plus an append-only *journal*
+(``journal.ndjson``) are together the source of truth on restart:
+
+* A regular commit never rewrites the full backup list.  It appends exactly
+  one small, checksummed journal record describing only the newly admitted
+  backup and the backups evicted in the same round.  Registration of the new
+  backup and eviction therefore become a single atomic change.
+* The journal is replayed on top of the snapshot at startup.  A torn tail
+  (crash mid-append) fails its checksum and is truncated, so every durable
+  prefix stays recoverable.
+* Periodic *compaction* rewrites the snapshot from the in-memory state and
+  clears the journal.  It runs automatically once the journal grows past
+  ``max(2 x snapshot size, 4 KiB)`` (and when a snapshot does not yet exist),
+  so with a stable retained set neither the on-disk manifest footprint nor
+  the amount of data read on restart keeps growing with the cumulative number
+  of rotations; it can also be triggered explicitly.
+* Legacy version-1 manifests (full list in ``manifest.json`` with a
+  ``manifest.json.bak`` copy) are migrated automatically on first startup.
+* Block files are reconciled against the recovered state at startup:
+  unreferenced files are removed and referenced-but-missing files are fatal.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import uuid
@@ -28,11 +50,25 @@ from typing import AsyncIterator
 
 import anyio
 
+# Snapshot holding the full compacted state.
 MANIFEST_NAME = "manifest.json"
 MANIFEST_TMP = "manifest.json.tmp"
+# Legacy v1 backup copy (v2 keeps state recoverable via snapshot + journal).
 MANIFEST_BAK = "manifest.json.bak"
+# Append-only delta journal, one JSON object per line.
+JOURNAL_NAME = "journal.ndjson"
+# During compaction the live journal is atomically renamed here; a leftover
+# means a crash between the snapshot rewrite and journal removal, in which
+# case it is still replayed and then cleaned up on the next startup.
+JOURNAL_ARCHIVE_NAME = "journal.ndjson.old"
 BLOCKS_DIRNAME = "blocks"
 TMP_DIRNAME = "tmp"
+
+SNAPSHOT_VERSION = 2
+# Never compact on every tiny commit: below this floor the journal is left
+# alone even when it is larger than the (possibly empty) snapshot.
+COMPACTION_MIN_BYTES = 4 * 1024
+COMPACTION_RATIO = 2
 
 
 class InsufficientCapacityError(Exception):
@@ -49,6 +85,20 @@ class StorageSaveError(Exception):
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _fsync_dir(path: str) -> None:
+    """Best-effort fsync of a directory so renames/unlinks survive power loss."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 @dataclass
@@ -86,6 +136,35 @@ class BackupRecord:
         )
 
 
+@dataclass
+class JournalEntry:
+    """One atomic round of changes: one admitted backup and its evictions."""
+
+    seq: int
+    added: BackupRecord
+    evicted: list[str]
+
+    def to_dict(self) -> dict:
+        return {
+            "seq": self.seq,
+            "added": self.added.to_dict(),
+            "evicted": list(self.evicted),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "JournalEntry":
+        if not isinstance(data, dict):
+            raise ValueError("journal record must be an object")
+        entry = cls(
+            seq=int(data["seq"]),
+            added=BackupRecord.from_dict(data["added"]),
+            evicted=[str(b) for b in data.get("evicted", [])],
+        )
+        if not isinstance(data.get("evicted"), list):
+            raise ValueError("journal field 'evicted' must be a list")
+        return entry
+
+
 class BackupStore:
     def __init__(self, data_dir: str, capacity_bytes: int, chunk_size: int) -> None:
         self.data_dir = data_dir
@@ -97,6 +176,10 @@ class BackupStore:
         self.manifest_path = os.path.join(self.data_dir, MANIFEST_NAME)
         self.manifest_tmp_path = os.path.join(self.data_dir, MANIFEST_TMP)
         self.manifest_bak_path = os.path.join(self.data_dir, MANIFEST_BAK)
+        self.journal_path = os.path.join(self.data_dir, JOURNAL_NAME)
+        self.journal_archive_path = os.path.join(
+            self.data_dir, JOURNAL_ARCHIVE_NAME
+        )
 
         # Serialises uploads/eviction and protects all mutable state below.
         self._lock = anyio.Lock()
@@ -109,6 +192,9 @@ class BackupStore:
         self._orphan_bytes: dict[str, int] = {}
         self._seq = 0
         self._active_restores = 0
+        # Highest journal sequence already applied; snapshots apply up to and
+        # including this number, journal entries must follow it consecutively.
+        self._journal_seq = 0
 
     # ------------------------------------------------------------------ paths
     def block_path(self, digest: str) -> str:
@@ -125,30 +211,170 @@ class BackupStore:
         os.makedirs(self.blocks_dir, exist_ok=True)
         os.makedirs(self.tmp_dir, exist_ok=True)
 
-        data = await anyio.to_thread.run_sync(self._load_manifest)
-        if data is not None:
-            self.capacity_bytes = int(data.get("capacity_bytes", self.capacity_bytes))
-            self.chunk_size = int(data.get("chunk_size", self.chunk_size))
-            self._seq = int(data.get("next_seq", 0))
-            for item in data.get("backups", []):
-                record = BackupRecord.from_dict(item)
-                self._backups[record.id] = record
-                self._order.append(record.id)
-                for digest, size in record.blocks:
-                    self._block_refs.setdefault(digest, size)
-
+        await anyio.to_thread.run_sync(self._recover_state)
         referenced = set(self._block_refs)
         await anyio.to_thread.run_sync(self._reconcile_blocks, referenced)
         await anyio.to_thread.run_sync(self._cleanup_tmp)
-        # Persist once so capacity/chunk-size configuration changes stick.
-        await self._persist_manifest()
+        await anyio.to_thread.run_sync(self._cleanup_stale_manifest_tmp)
 
-    def _load_manifest(self) -> dict | None:
-        for path in (self.manifest_path, self.manifest_bak_path):
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as fh:
-                    return json.load(fh)
+    def _recover_state(self) -> None:
+        snapshot = self._read_snapshot()
+        if snapshot is not None:
+            self._apply_snapshot(snapshot)
+        # A leftover archive means a previous compaction crashed after the new
+        # snapshot was published but before the folded journal was removed.
+        # Replay live deltas first, then any archived ones, each chaining on
+        # the sequence applied so far; entries already folded into the snapshot
+        # are detected as stale and simply skipped.
+        self._replay_journal_file(self.journal_path, truncate_bad_tail=True)
+        self._replay_journal_file(
+            self.journal_archive_path, truncate_bad_tail=False
+        )
+        if os.path.exists(self.journal_archive_path):
+            try:
+                os.unlink(self.journal_archive_path)
+            except FileNotFoundError:
+                pass
+            _fsync_dir(self.data_dir)
+
+    def _read_snapshot(self) -> dict | None:
+        """Load the v2 snapshot, migrating a legacy v1 manifest if needed."""
+        if os.path.exists(self.manifest_path):
+            with open(self.manifest_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if data.get("version") == SNAPSHOT_VERSION:
+                return data
+            # A pre-upgrade v1 full-list manifest: hand it to migration.
+            return self._migrate_legacy(data)
+        if os.path.exists(self.manifest_bak_path):
+            with open(self.manifest_bak_path, "r", encoding="utf-8") as fh:
+                legacy = json.load(fh)
+            return self._migrate_legacy(legacy)
         return None
+
+    def _migrate_legacy(self, legacy: dict) -> dict:
+        """Turn a v1 full-list manifest into an in-memory v2 snapshot.
+
+        Backup ids, FIFO ordering and per-backup sequence numbers are carried
+        over untouched, so existing backups keep their original numbers and
+        later rotations continue in the original intake order.  The legacy
+        files are replaced by the v2 snapshot and removed before startup
+        completes.
+        """
+        if not isinstance(legacy, dict) or "backups" not in legacy:
+            raise RuntimeError("corrupt storage: unrecognised manifest format")
+        snapshot = {
+            "version": SNAPSHOT_VERSION,
+            "capacity_bytes": int(
+                legacy.get("capacity_bytes", self.capacity_bytes)
+            ),
+            "chunk_size": int(legacy.get("chunk_size", self.chunk_size)),
+            "next_seq": int(legacy.get("next_seq", 0)),
+            "journal_seq": int(legacy.get("next_seq", 0)) - 1,
+            "backups": legacy["backups"],
+        }
+        self._write_snapshot_sync(snapshot)
+        for stale in (self.manifest_bak_path, self.journal_path,
+                      self.journal_archive_path):
+            try:
+                os.unlink(stale)
+            except FileNotFoundError:
+                pass
+        _fsync_dir(self.data_dir)
+        return snapshot
+
+    def _apply_snapshot(self, data: dict) -> None:
+        self.capacity_bytes = int(data.get("capacity_bytes", self.capacity_bytes))
+        self.chunk_size = int(data.get("chunk_size", self.chunk_size))
+        self._seq = int(data.get("next_seq", 0))
+        self._journal_seq = int(data.get("journal_seq", data.get("next_seq", 0) - 1))
+        self._backups.clear()
+        self._order.clear()
+        self._block_refs.clear()
+        for item in data.get("backups", []):
+            record = BackupRecord.from_dict(item)
+            self._backups[record.id] = record
+            self._order.append(record.id)
+            for digest, size in record.blocks:
+                self._block_refs.setdefault(digest, size)
+
+    def _replay_journal_file(
+        self, path: str, truncate_bad_tail: bool
+    ) -> None:
+        """Replay one checksummed journal file on top of the loaded state.
+
+        Every line is independently checksummed.  The first malformed/torn
+        line ends replay; for the live journal the file is truncated back to
+        the last good byte offset so a partial append from a crash cannot be
+        resurrected.  Records already folded into a snapshot (a leftover
+        compaction archive) are skipped rather than treated as a gap.
+        """
+        if not os.path.exists(path):
+            return
+        with open(path, "rb") as fh:
+            raw = fh.read()
+
+        good_offset = 0
+        for line in raw.splitlines(keepends=True):
+            try:
+                entry = self._decode_journal_line(line)
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+                break
+            if entry.seq <= self._journal_seq:
+                # Already applied via a newer snapshot: skip silently.
+                good_offset += len(line)
+                continue
+            if entry.seq != self._journal_seq + 1:
+                break
+            self._apply_journal_entry(entry)
+            self._journal_seq = entry.seq
+            good_offset += len(line)
+
+        if truncate_bad_tail and good_offset != len(raw):
+            self._truncate_journal(good_offset)
+
+    @staticmethod
+    def _decode_journal_line(line: bytes) -> JournalEntry:
+        envelope = json.loads(line.decode("utf-8"))
+        if not isinstance(envelope, dict) or "sha256" not in envelope:
+            raise ValueError("journal record missing checksum")
+        digest = str(envelope["sha256"])
+        payload = envelope.get("payload")
+        if not isinstance(payload, dict):
+            raise ValueError("journal record missing payload")
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        actual = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual, digest):
+            raise ValueError("journal record checksum mismatch")
+        return JournalEntry.from_dict(payload)
+
+    def _apply_journal_entry(self, entry: JournalEntry) -> None:
+        # Eviction and admission are one logical change; replay both together.
+        for backup_id in entry.evicted:
+            record = self._backups.pop(backup_id, None)
+            if record is not None:
+                try:
+                    self._order.remove(backup_id)
+                except ValueError:
+                    pass
+        self._backups[entry.added.id] = entry.added
+        if entry.added.id not in self._order:
+            self._order.append(entry.added.id)
+        self._seq = max(self._seq, entry.added.seq + 1)
+        # Rebuild the live reference map from the surviving backups: an entry
+        # may evict the only backup referencing a block, so refs cannot simply
+        # accumulate across replay.  (Pinned orphans never survive a restart.)
+        self._block_refs.clear()
+        for backup_id in self._order:
+            for digest, size in self._backups[backup_id].blocks:
+                self._block_refs.setdefault(digest, size)
+
+    def _truncate_journal(self, offset: int) -> None:
+        with open(self.journal_path, "r+b") as fh:
+            fh.truncate(offset)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _fsync_dir(self.data_dir)
 
     def _reconcile_blocks(self, referenced: set[str]) -> None:
         on_disk: set[str] = set()
@@ -162,7 +388,8 @@ class BackupStore:
                     for block in os.scandir(shard2.path):
                         if block.is_file():
                             on_disk.add(block.name)
-        # Orphan files from a crash mid-commit are safe to drop.
+        # Orphan files from a crash mid-commit are safe to drop: the recovered
+        # manifest is the sole authority on which blocks must exist.
         for digest in on_disk - referenced:
             try:
                 os.unlink(self.block_path(digest))
@@ -185,30 +412,108 @@ class BackupStore:
                 except FileNotFoundError:
                     pass
 
-    # --------------------------------------------------------------- manifest
-    def _serialize(self) -> dict:
+    def _cleanup_stale_manifest_tmp(self) -> None:
+        try:
+            os.unlink(self.manifest_tmp_path)
+        except FileNotFoundError:
+            pass
+
+    # ------------------------------------------------------------- snapshot
+    def _snapshot_dict(self) -> dict:
         return {
-            "version": 1,
+            "version": SNAPSHOT_VERSION,
             "capacity_bytes": self.capacity_bytes,
             "chunk_size": self.chunk_size,
             "next_seq": self._seq,
+            "journal_seq": self._journal_seq,
             "backups": [self._backups[b].to_dict() for b in self._order],
         }
 
-    def _write_manifest_sync(self) -> None:
-        payload = json.dumps(self._serialize(), ensure_ascii=False)
+    def _write_snapshot_sync(self, snapshot: dict) -> None:
+        payload = json.dumps(snapshot, ensure_ascii=False)
         with open(self.manifest_tmp_path, "w", encoding="utf-8") as fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(self.manifest_tmp_path, self.manifest_path)
-        with open(self.manifest_bak_path, "w", encoding="utf-8") as fh:
-            fh.write(payload)
+        _fsync_dir(self.data_dir)
+
+    def _encode_journal_line(self, entry: JournalEntry) -> bytes:
+        payload = entry.to_dict()
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        envelope = {"sha256": digest, "payload": payload}
+        return (json.dumps(envelope, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def _append_journal_sync(self, entry: JournalEntry) -> None:
+        line = self._encode_journal_line(entry)
+        # Plain append plus fsync: the store serialises commits with a lock,
+        # and a torn tail is detected by checksum and truncated on recovery.
+        with open(self.journal_path, "ab") as fh:
+            fh.write(line)
             fh.flush()
             os.fsync(fh.fileno())
+        _fsync_dir(self.data_dir)
 
-    async def _persist_manifest(self) -> None:
-        await anyio.to_thread.run_sync(self._write_manifest_sync)
+    def _clear_journal_sync(self) -> None:
+        with open(self.journal_path, "wb") as fh:
+            fh.flush()
+            os.fsync(fh.fileno())
+        _fsync_dir(self.data_dir)
+
+    def _compaction_due(self) -> bool:
+        if not os.path.exists(self.manifest_path):
+            return True
+        try:
+            journal_size = os.path.getsize(self.journal_path)
+            snapshot_size = os.path.getsize(self.manifest_path)
+        except OSError:
+            return False
+        if journal_size < COMPACTION_MIN_BYTES:
+            return False
+        return journal_size >= COMPACTION_RATIO * max(snapshot_size, 1)
+
+    async def compact(self) -> dict:
+        """Rewrite a full snapshot from live state and drop the journal.
+
+        Failures leave the previous snapshot and journal intact, so recovery
+        semantics never depend on compaction succeeding.
+        """
+        async with self._lock:
+            await anyio.to_thread.run_sync(self._compact_sync)
+        return self.manifest_stats()
+
+    def _compact_sync(self) -> None:
+        # 1. Publish the new snapshot (atomic rename + directory fsync).
+        snapshot = self._snapshot_dict()
+        self._write_snapshot_sync(snapshot)
+        # 2. Move the folded journal aside atomically.  If the process dies
+        #    right here, the next startup replays this archive against the new
+        #    snapshot (its seqs are <= journal_seq and are skipped) and then
+        #    deletes it; no committed delta can be lost or double-applied.
+        if os.path.exists(self.journal_path):
+            os.replace(self.journal_path, self.journal_archive_path)
+            _fsync_dir(self.data_dir)
+        # 3. A fresh empty live journal for subsequent commits.
+        self._clear_journal_sync()
+        # 4. The archive is no longer needed once the empty journal is durable.
+        if os.path.exists(self.journal_archive_path):
+            os.unlink(self.journal_archive_path)
+            _fsync_dir(self.data_dir)
+
+    def manifest_stats(self) -> dict:
+        snapshot_bytes = 0
+        journal_bytes = 0
+        if os.path.exists(self.manifest_path):
+            snapshot_bytes = os.path.getsize(self.manifest_path)
+        if os.path.exists(self.journal_path):
+            journal_bytes = os.path.getsize(self.journal_path)
+        return {
+            "snapshot_bytes": snapshot_bytes,
+            "journal_bytes": journal_bytes,
+            "manifest_bytes": snapshot_bytes + journal_bytes,
+            "journal_seq": self._journal_seq,
+        }
 
     # ------------------------------------------------------------- statistics
     @property
@@ -224,6 +529,7 @@ class BackupStore:
             "backup_count": len(self._backups),
             "active_restores": self._active_restores,
             "chunk_size": self.chunk_size,
+            **self.manifest_stats(),
         }
 
     def list_backups(self) -> list[dict]:
@@ -366,62 +672,60 @@ class BackupStore:
                 new_backups[upload_id] = record
                 new_order = [b for b in self._order if b not in evicted_set]
                 new_order.append(upload_id)
-            except Exception:
-                await self._discard_staging(upload_id, staged)
-                raise
 
-            # 3. Persist the new manifest *before* swapping state or deleting
-            #    files.  On failure here, old in-memory state and the old
-            #    manifest are untouched; placed blocks become harmless orphans
-            #    reconciled at next startup, and staging copies are removed.
-            old_state = (
-                self._block_refs,
-                self._backups,
-                self._order,
-                self._seq,
-                dict(self._orphan_bytes),
-            )
-            # Capture sizes from the *old* live map before swapping state,
-            # since pinned dead blocks are excluded from the new map.
-            orphan_sizes = {d: self._block_refs[d] for d in pinned_orphans}
-            old_orphan_snapshot = dict(self._orphan_bytes)
+                # Sizes of blocks that survive only because of in-flight
+                # restores; captured from the old live map before swapping.
+                orphan_sizes = {d: self._block_refs[d] for d in pinned_orphans}
+                old_orphan_snapshot = dict(self._orphan_bytes)
 
-            try:
-                self._block_refs = new_block_refs
-                self._backups = new_backups
-                self._order = new_order
-                self._seq += 1
-
-                # Reconcile the orphan accounting with the new live set.
-                # A block is a "live" block exactly when some surviving (or
-                # newly committed) backup still references it.
                 new_orphans: dict[str, int] = {}
                 for digest, size in old_orphan_snapshot.items():
                     if digest in live_refs:
                         continue  # reclaimed by a surviving/new backup
-                    # Its pin may have been released since it became orphaned;
-                    # close_restore() removes the entry itself in that case,
-                    # so anything still present is genuinely still pinned.
                     new_orphans[digest] = size
                 for digest in pinned_orphans:
-                    # Dead blocks kept alive only by an in-flight restore.
                     new_orphans.setdefault(digest, orphan_sizes[digest])
                     new_block_refs.pop(digest, None)
-                self._orphan_bytes = new_orphans
 
-                await self._persist_manifest()
+                entry = JournalEntry(
+                    seq=self._journal_seq + 1,
+                    added=record,
+                    evicted=list(to_evict),
+                )
             except Exception:
-                (
-                    self._block_refs,
-                    self._backups,
-                    self._order,
-                    self._seq,
-                    self._orphan_bytes,
-                ) = old_state
                 await self._discard_staging(upload_id, staged)
                 raise
 
-            # 4. Manifest is durable. Remove blocks no one references or pins.
+            # 3. Make the change durable *before* swapping in-memory state.
+            #    The journal record is the single atomic unit that contains
+            #    both the new registration and this round's evictions.  If
+            #    this fails, the pre-commit manifest remains the only durable
+            #    state and keeps serving restores before and after restart;
+            #    placed blocks are harmless orphans reconciled at startup.
+            try:
+                await anyio.to_thread.run_sync(self._append_journal_sync, entry)
+            except OSError as exc:
+                await self._discard_staging(upload_id, staged)
+                raise StorageSaveError(str(exc)) from exc
+
+            # 4. Durable commit point reached: publish the new view.
+            self._block_refs = new_block_refs
+            self._backups = new_backups
+            self._order = new_order
+            self._orphan_bytes = new_orphans
+            self._seq += 1
+            self._journal_seq = entry.seq
+
+            # 5. Periodic housekeeping: fold the journal into a fresh snapshot
+            #    so manifest footprint and restart replay stay bounded as
+            #    rotations accumulate.  A failure here never undoes the commit.
+            if self._compaction_due():
+                try:
+                    await anyio.to_thread.run_sync(self._compact_sync)
+                except OSError:
+                    pass
+
+            # 6. Manifest is durable. Remove blocks no one references or pins.
             await anyio.to_thread.run_sync(self._delete_blocks, deletable)
             await self._discard_staging(upload_id, staged)
 

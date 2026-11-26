@@ -70,6 +70,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def storage_info() -> dict:
         return store.stats()
 
+    @app.post("/storage/compact")
+    async def compact_manifest() -> dict:
+        # Fold the delta journal into a fresh full snapshot.  Compaction also
+        # runs automatically; this endpoint only forces it ahead of schedule.
+        return await store.compact()
+
     @app.get("/backups")
     async def list_backups() -> dict:
         return {"backups": store.list_backups()}
